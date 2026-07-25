@@ -1,6 +1,6 @@
 import { clearSessionJobState } from '../utils/sessionState';
 
-const BASE_URL = 'http://localhost:5000/api';
+const BASE_URL = 'https://taskforge-oy9r.onrender.com/api';
 
 export const apiClient = {
   async fetch(endpoint, options = {}) {
