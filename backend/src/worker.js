@@ -2,6 +2,7 @@ require('dns').setDefaultResultOrder('ipv4first');
 
 const pool = require('./config/db');
 const jobQueue = require('./queue/queue');
+const { withTimeout } = require('./utils/withTimeout');
 const { Worker } = require('bullmq');
 const connection = require('./config/redis');
 const { processNotificationJob } = require('./queue/handlers/notification.handler');
@@ -11,7 +12,7 @@ const { processReportJob } = require('./queue/handlers/report.handler');
 const express = require('express');
 const healthApp = express();
 healthApp.get('/', (req, res) => res.send('Worker is alive'));
-healthApp.listen(process.env.WORKER_PORT || 10001, () => {
+healthApp.listen(process.env.PORT || process.env.WORKER_PORT || 10001, () => {
     console.log('Worker health-check endpoint listening');
 });
 
@@ -35,6 +36,7 @@ worker.on('completed', (job) => {
 });
 
 worker.on('failed', (job, err) => {
+
     console.error(`BullMQ job ${job?.id} errored unexpectedly (outside the handler's own error handling):`, err.message);
 });
 
@@ -49,10 +51,15 @@ async function checkForDueRetries() {
 
         for (const job of result.rows) {
             console.log(`Re-queueing job ${job.id} — retry delay elapsed`);
-            await jobQueue.add('process-job', {
-                jobId: job.id,
-                type: job.job_type
-            });
+            try {
+                await withTimeout(
+                    jobQueue.add('process-job', { jobId: job.id, type: job.job_type }),
+                    5000,
+                    'enqueue'
+                );
+            } catch (queueErr) {
+                console.error(`Failed to re-queue job ${job.id} — scheduled_for is already cleared, next reconciliation sweep will retry it:`, queueErr.message);
+            }
         }
     } catch (err) {
         console.error('Retry check error:', err);
@@ -73,13 +80,31 @@ async function reconcileStaleJobs() {
             console.log(`Recovered ${orphanedProcessing.rows.length} job(s) stuck in PROCESSING`);
         }
 
+        const orphanedRetrying = await pool.query(
+            `UPDATE jobs
+             SET scheduled_for = NOW()
+             WHERE status = 'RETRYING' AND scheduled_for IS NULL AND updated_at <= NOW() - INTERVAL '2 minutes'
+             RETURNING id`
+        );
+        if (orphanedRetrying.rows.length > 0) {
+            console.log(`Recovered ${orphanedRetrying.rows.length} job(s) stuck in RETRYING with no scheduled_for`);
+        }
+
         const stalePending = await pool.query(
             `SELECT id, job_type FROM jobs
              WHERE status = 'PENDING' AND created_at <= NOW() - INTERVAL '2 minutes'`
         );
         for (const job of stalePending.rows) {
             console.log(`Re-enqueueing stale PENDING job ${job.id}`);
-            await jobQueue.add('process-job', { jobId: job.id, type: job.job_type });
+            try {
+                await withTimeout(
+                    jobQueue.add('process-job', { jobId: job.id, type: job.job_type }),
+                    5000,
+                    'enqueue'
+                );
+            } catch (queueErr) {
+                console.error(`Failed to re-enqueue job ${job.id} — it's still PENDING, will retry on the next sweep:`, queueErr.message);
+            }
         }
     } catch (err) {
         console.error('Reconciliation error:', err);
