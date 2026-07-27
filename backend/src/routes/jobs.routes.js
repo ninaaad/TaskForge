@@ -14,12 +14,7 @@ const upload = multer({ dest: 'uploads/' });
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const ATTACHMENTS_BUCKET = process.env.SUPABASE_ATTACHMENTS_BUCKET || 'campaign-attachments';
- 
-// multer saves the file to THIS service's local disk, which the worker (a
-// separate Render service with its own disk) can never read. Uploading it to
-// Supabase Storage instead gives both services a shared, durable location —
-// nodemailer can attach directly from the resulting URL, so the worker's
-// notification handler doesn't need to change at all.
+
 async function uploadAttachmentToSupabase(campaignId, file) {
     const fileBuffer = fs.readFileSync(file.path);
     const storagePath = `${campaignId}/${Date.now()}-${file.originalname}`;
@@ -41,8 +36,6 @@ async function uploadAttachmentToSupabase(campaignId, file) {
         throw new Error(`Supabase Storage upload failed: ${uploadRes.status} ${errText}`);
     }
  
-    // Local temp file's only job was to get here — Render's disk is ephemeral
-    // anyway, but no reason to leave it lying around either.
     fs.unlink(file.path, () => {});
  
     return `${SUPABASE_URL}/storage/v1/object/public/${ATTACHMENTS_BUCKET}/${storagePath}`;
@@ -67,10 +60,7 @@ router.post('/notification', authMiddleware, async (req, res) => {
             [user_id, JSON.stringify({ to, subject, body })]
         );
         const job = result.rows[0];
- 
-        // If this fails (Redis unreachable or over quota), the job stays safely
-        // PENDING in Postgres — the worker's reconciliation sweep will pick it
-        // up and push it again shortly. Don't let a Redis hiccup fail the request.
+
         try {
             await withTimeout(
                 jobQueue.add('process-job', { jobId: job.id, type: job.job_type }),
@@ -188,7 +178,6 @@ router.post('/notification/campaign',
         const user_id = req.user.sub;
         let recipients = [];
  
-        // Parse recipients from manual text field (comma or newline separated)
         if (req.body.recipients_text) {
             recipients = req.body.recipients_text
                 .split(/[\n,]/)
@@ -196,7 +185,6 @@ router.post('/notification/campaign',
                 .filter(e => e.length > 0);
         }
  
-        // Parse recipients from uploaded CSV/Excel, if provided
         if (req.files?.recipients_file) {
             const filePath = req.files.recipients_file[0].path;
             const workbook = xlsx.readFile(filePath);
@@ -211,7 +199,7 @@ router.post('/notification/campaign',
             }
         }
  
-        recipients = [...new Set(recipients)]; // remove duplicates
+        recipients = [...new Set(recipients)];
  
         if (recipients.length === 0) {
             return res.status(400).json({
@@ -239,7 +227,6 @@ router.post('/notification/campaign',
             );
             const campaign = campaignResult.rows[0];
  
-            // Save attachment references, if any were uploaded
             const attachmentRefs = [];
             if (req.files?.attachments) {
                 for (const file of req.files.attachments) {
@@ -269,9 +256,6 @@ router.post('/notification/campaign',
  
             await client.query('COMMIT');
  
-            // Same reasoning as the single-job routes above: a Redis failure here
-            // must not undo the campaign or lose a recipient. Each unqueued job
-            // just stays PENDING and gets swept up by the worker's reconciliation pass.
             for (const job of createdJobs) {
                 try {
                     await withTimeout(
